@@ -1,0 +1,117 @@
+import { ApiError } from '../utils/ApiError.js';
+
+const API_BASE_URL = 'https://api.data.gov.in/resource';
+const DEFAULT_TIMEOUT_MS = 10_000;
+const PRICE_FIELDS = ['min_price', 'max_price', 'modal_price'];
+
+function toPriceNumber(value, fieldName) {
+  const price = Number(value);
+  if (value === null || value === undefined || String(value).trim() === '' || !Number.isFinite(price)) {
+    throw new ApiError(502, `AGMARKNET returned an invalid ${fieldName} value`);
+  }
+  return price;
+}
+
+function normalizeRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new ApiError(502, 'AGMARKNET returned a record with an invalid structure');
+  }
+  const sourcePricesInrPerQuintal = Object.fromEntries(
+    PRICE_FIELDS.map((field) => [field, toPriceNumber(record[field], field)]),
+  );
+  return {
+    commodity: record.commodity ?? null,
+    variety: record.variety ?? null,
+    grade: record.grade ?? null,
+    market: record.market ?? null,
+    state: record.state ?? null,
+    district: record.district ?? null,
+    reportDate: record.arrival_date ?? null,
+    sourcePriceUnit: 'INR per quintal',
+    sourcePricesInrPerQuintal,
+    pricesInrPerKg: {
+      minimum: sourcePricesInrPerQuintal.min_price / 100,
+      maximum: sourcePricesInrPerQuintal.max_price / 100,
+      modal: sourcePricesInrPerQuintal.modal_price / 100,
+    },
+  };
+}
+
+function validateQuery(query) {
+  const allowedFields = new Set(['commodity', 'state', 'district', 'market', 'limit', 'offset']);
+  const unknownField = Object.keys(query).find((field) => !allowedFields.has(field));
+  if (unknownField) {
+    throw new ApiError(400, `Unsupported query parameter: ${unknownField}`);
+  }
+  const filters = ['commodity', 'state', 'district', 'market'];
+  const normalized = {};
+  for (const field of filters) {
+    if (query[field] !== undefined) {
+      if (typeof query[field] !== 'string' || !query[field].trim()) {
+        throw new ApiError(400, `${field} must be a non-empty string`);
+      }
+      normalized[field] = query[field].trim();
+    }
+  }
+  const limit = query.limit === undefined ? 10 : Number(query.limit);
+  const offset = query.offset === undefined ? 0 : Number(query.offset);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new ApiError(400, 'limit must be an integer between 1 and 100');
+  }
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw new ApiError(400, 'offset must be a non-negative integer');
+  }
+  return { filters: normalized, limit, offset };
+}
+
+/** Fetch and normalize AGMARKNET records. fetchImpl is injectable for tests. */
+export async function getMarketPrices(query = {}, options = {}) {
+  const { filters, limit, offset } = validateQuery(query);
+  const env = options.env ?? process.env;
+  const apiKey = env.AGMARKNET_API_KEY;
+  const resourceId = env.AGMARKNET_RESOURCE_ID;
+  if (!apiKey || !resourceId) {
+    throw new ApiError(500, 'AGMARKNET_API_KEY and AGMARKNET_RESOURCE_ID must be configured');
+  }
+
+  const url = new URL(`${API_BASE_URL}/${encodeURIComponent(resourceId)}`);
+  url.searchParams.set('api-key', apiKey);
+  url.searchParams.set('format', 'json');
+  url.searchParams.set('limit', String(limit));
+  url.searchParams.set('offset', String(offset));
+  for (const [field, value] of Object.entries(filters)) {
+    url.searchParams.set(`filters[${field}]`, value);
+  }
+
+  let response;
+  try {
+    response = await (options.fetchImpl ?? fetch)(url, {
+      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+      throw new ApiError(504, 'AGMARKNET request timed out');
+    }
+    throw new ApiError(502, 'Could not reach the AGMARKNET service');
+  }
+  if (!response.ok) {
+    throw new ApiError(502, `AGMARKNET request failed with status ${response.status}`);
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new ApiError(502, 'AGMARKNET returned invalid JSON');
+  }
+  if (!payload || !Array.isArray(payload.records)) {
+    throw new ApiError(502, 'AGMARKNET response did not contain a records array');
+  }
+  return {
+    total: Number(payload.total) || 0,
+    count: payload.records.length,
+    limit,
+    offset,
+    records: payload.records.map(normalizeRecord),
+  };
+}
