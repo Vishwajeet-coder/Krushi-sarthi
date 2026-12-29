@@ -18,3 +18,14 @@ test('unknown routes are handled by centralized error middleware', async () => {
   assert.equal(response.body.success, false);
   assert.match(response.body.message, /Route not found/);
 });
+
+test('POST /api/v1/compare is mounted and uses centralized ApiError responses', async () => {
+  const response = await request(app).post('/api/v1/compare').send({
+    commodity: 'Pomegranate', grade: 'A', quantity: 0, localOffer: 50,
+    location: { state: 'Maharashtra', district: 'Pune' }, scope: 'ALL_INDIA',
+  });
+
+  assert.equal(response.status, 400);
+  assert.equal(response.body.success, false);
+  assert.match(response.body.message, /quantity is outside the allowed range/);
+});

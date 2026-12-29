@@ -14,7 +14,8 @@ function requireText(value, field) {
 }
 
 export async function estimateSellingCosts(body = {}, {
-  configModel = SellingCostConfig, transportModel = TransportRate,
+  configModel = SellingCostConfig, transportModel = TransportRate, transportResult,
+  requireCompleteCostInputs = false,
 } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'Request body must be a JSON object');
   const unknown = Object.keys(body).find((field) => !INPUT_FIELDS.has(field));
@@ -29,6 +30,12 @@ export async function estimateSellingCosts(body = {}, {
   const configs = await configModel.find({ commodity: exact(commodity), active: true, $or: [{ destinationMarket: exact(destinationMarket) }, { destinationMarket: null }, { destinationMarket: { $exists: false } }] }).sort({ lastUpdated: -1 }).lean();
   const config = configs.find((item) => item.destinationMarket?.toLocaleLowerCase('en-IN') === destinationMarket.toLocaleLowerCase('en-IN'))
     ?? configs.find((item) => !item.destinationMarket) ?? {};
+  const completeFarmerCosts = COST_FIELDS.every((field) => Object.hasOwn(body, field));
+  const completeConfiguredCosts = COST_FIELDS.every((field) => typeof config[field] === 'number' && Number.isFinite(config[field]));
+  const allCostsKnown = COST_FIELDS.every((field) => Object.hasOwn(body, field) || (typeof config[field] === 'number' && Number.isFinite(config[field])));
+  if (requireCompleteCostInputs && !allCostsKnown) {
+    throw new ApiError(422, 'A selling cost configuration is missing or incomplete; provide every missing cost override for this market');
+  }
   const costs = {};
   for (const field of COST_FIELDS) costs[field] = Object.hasOwn(body, field) ? body[field] : (config[field] ?? (field === 'boxCapacity' ? undefined : 0));
 
@@ -41,9 +48,14 @@ export async function estimateSellingCosts(body = {}, {
   const saleableQuantity = typeof quantity === 'number' && typeof lossPercentage === 'number'
     ? quantity * (1 - lossPercentage / 100)
     : quantity;
-  const transport = await getTransportationCost({
+  const transport = transportResult ?? await getTransportationCost({
     sourceState, sourceDistrict, destinationState, destinationDistrict, destinationMarket,
     commodity, quantityKg: saleableQuantity, transportQuotation: body.transportQuotation,
   }, transportModel);
-  return calculateSellingCosts(calculationInput, transport);
+  const costConfigurationSource = configs.length === 0 ? (completeFarmerCosts ? 'FARMER_OVERRIDES' : 'MISSING')
+    : !completeConfiguredCosts && Object.keys(body).some((field) => COST_FIELDS.includes(field)) ? 'CONFIGURATION_WITH_FARMER_OVERRIDES'
+      : config.destinationMarket ? 'MARKET_SPECIFIC' : 'COMMODITY_DEFAULT';
+  const result = calculateSellingCosts(calculationInput, transport);
+  result.costConfigurationSource = costConfigurationSource;
+  return result;
 }

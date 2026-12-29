@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SEARCH_SCOPES, buildEligibleMarketMatch, createEligibleMarketPipeline,
-  findEligibleMarkets, listMarketOptions,
+  findEligibleMarkets, findAllEligibleMarkets, listMarketOptions,
 } from '../src/services/marketDiscovery.service.js';
 
 const now = new Date('2026-12-29T12:00:00.000Z');
@@ -88,4 +88,12 @@ test('option endpoints query only MongoDB distinct values and sort results', asy
   assert.equal(calls[0].filter.state.$regex, '^Maharashtra$');
   assert.deepEqual(values, ['Nashik', 'Pune']);
   await assert.rejects(listMarketOptions('districts', {}, model), /state is required/);
+});
+
+test('comparison market query reuses discovery filters without page truncation', async () => {
+  let pipeline;
+  const model = { aggregate(value) { pipeline = value; return { allowDiskUse() { return this; }, exec: async () => [{ results: [{ market: 'A' }, { market: 'B' }] }] }; } };
+  const results = await findAllEligibleMarkets({ commodity: 'Pomegranate', scope: 'ALL_INDIA', includeStale: 'true' }, { model, env: {}, now: new Date('2026-12-29T00:00:00Z') });
+  assert.equal(results.length, 2);
+  assert.equal(pipeline.at(-1).$facet.results.some((stage) => '$skip' in stage || '$limit' in stage), false);
 });

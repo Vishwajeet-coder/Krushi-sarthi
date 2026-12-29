@@ -9,6 +9,7 @@ const transportRateSchema = new mongoose.Schema({
   commodity: { type: String, trim: true, default: null },
   ratePerKg: { type: Number, required: true, min: 0 },
   minimumCharge: { type: Number, min: 0, default: 0 },
+  travelTimeDays: { type: Number, min: 0, validate: Number.isInteger },
   rateSource: { type: String, required: true, trim: true },
   isEstimated: { type: Boolean, default: true },
   lastUpdated: { type: Date, default: Date.now },

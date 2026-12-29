@@ -135,6 +135,15 @@ export async function findEligibleMarkets(query = {}, { model = MarketPrice, env
   };
 }
 
+/** Same filters and freshness rules as the public list, without page truncation. */
+export async function findAllEligibleMarkets(query = {}, { model = MarketPrice, env = process.env, now = new Date() } = {}) {
+  const pipeline = createEligibleMarketPipeline({ ...query, page: 1, limit: 100 }, { env, now });
+  const facet = pipeline.at(-1).$facet;
+  facet.results = facet.results.filter((stage) => !('$skip' in stage) && !('$limit' in stage));
+  const [result = { results: [] }] = await model.aggregate(pipeline).allowDiskUse(true).exec();
+  return result.results;
+}
+
 export async function listMarketOptions(kind, query = {}, model = MarketPrice) {
   const allowed = new Set(['state', 'district']);
   const unknown = Object.keys(query).find((key) => !allowed.has(key));

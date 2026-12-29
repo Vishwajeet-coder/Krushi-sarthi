@@ -47,6 +47,7 @@ export async function getTransportationCost({
   return {
     status: 'AVAILABLE', source: 'STORED_ESTIMATE', totalCost,
     ratePerKg: route.ratePerKg, minimumCharge: route.minimumCharge ?? 0,
+    travelTimeDays: route.travelTimeDays,
     rateSource: route.rateSource, isEstimated: route.isEstimated,
     route: { sourceDistrict: route.sourceDistrict, destinationMarket: route.destinationMarket },
   };
