@@ -21,4 +21,9 @@ marketPriceSchema.index(
   { unique: true, name: 'market_daily_record_unique' },
 );
 
+marketPriceSchema.index(
+  { commodity: 1, state: 1, district: 1, arrivalDate: -1 },
+  { name: 'market_discovery_geography' },
+);
+
 export const MarketPrice = mongoose.models.MarketPrice || mongoose.model('MarketPrice', marketPriceSchema);
