@@ -64,8 +64,8 @@ function validateQuery(query) {
   return { filters: normalized, limit, offset };
 }
 
-/** Fetch and normalize AGMARKNET records. fetchImpl is injectable for tests. */
-export async function getMarketPrices(query = {}, options = {}) {
+/** Fetch one normalized page from AGMARKNET. fetchImpl is injectable for tests. */
+export async function fetchAgmarknetPage(query = {}, options = {}) {
   const { filters, limit, offset } = validateQuery(query);
   const env = options.env ?? process.env;
   const apiKey = env.AGMARKNET_API_KEY;
@@ -115,3 +115,6 @@ export async function getMarketPrices(query = {}, options = {}) {
     records: payload.records.map(normalizeRecord),
   };
 }
+
+/** Retained as a provider-level helper for compatibility with existing callers. */
+export const getMarketPrices = fetchAgmarknetPage;
