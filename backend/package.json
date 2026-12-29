@@ -8,6 +8,7 @@
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
     "sync:market": "node src/jobs/syncMarket.js",
+    "seed:transport-demo": "node src/jobs/seedTransportDemo.js",
     "test": "node --test"
   },
   "dependencies": {

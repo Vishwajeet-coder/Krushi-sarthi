@@ -26,4 +26,9 @@ marketPriceSchema.index(
   { name: 'market_discovery_geography' },
 );
 
+marketPriceSchema.index(
+  { state: 1, district: 1, market: 1, commodity: 1, arrivalDate: 1 },
+  { name: 'market_forecast_history' },
+);
+
 export const MarketPrice = mongoose.models.MarketPrice || mongoose.model('MarketPrice', marketPriceSchema);
