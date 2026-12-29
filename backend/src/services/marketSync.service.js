@@ -7,6 +7,28 @@ import { ApiError } from '../utils/ApiError.js';
 const MAX_API_LIMIT = 100;
 let synchronizationRunning = false;
 
+function rejectionReason(error) {
+  const message = String(error?.message ?? '').toLowerCase();
+  if (message.includes('arrival date')) return 'INVALID_ARRIVAL_DATE';
+  if (message.includes('price') || message.includes('modal')) return 'INVALID_PRICE';
+  if (message.includes('unit')) return 'INVALID_UNIT';
+  return 'MISSING_OR_INVALID_REQUIRED_FIELD';
+}
+
+function providerFailureReason(error) {
+  if (error?.name === 'AbortError' || /timeout/i.test(String(error?.message ?? ''))) return 'PROVIDER_TIMEOUT';
+  if (/status|http/i.test(String(error?.message ?? ''))) return 'PROVIDER_HTTP_FAILURE';
+  return 'PROVIDER_REQUEST_FAILED';
+}
+
+function getWriteCounts(result = {}) {
+  const writeResult = result.result ?? result;
+  const insertedRecords = Number(result.upsertedCount ?? writeResult.upsertedCount ?? writeResult.nUpserted ?? 0);
+  const updatedRecords = Number(result.modifiedCount ?? writeResult.modifiedCount ?? writeResult.nModified ?? 0);
+  const matchedRecords = Number(result.matchedCount ?? writeResult.matchedCount ?? writeResult.nMatched ?? updatedRecords);
+  return { insertedRecords, updatedRecords, unchangedRecords: Math.max(0, matchedRecords - updatedRecords) };
+}
+
 export async function synchronizeMarketData({
   fetchPage = fetchAgmarknetPage, model = MarketPrice, stateModel = MarketSyncState, env = process.env,
   commodities = (env.MARKET_SYNC_COMMODITIES ?? 'Pomegranate').split(',').map((v) => v.trim()).filter(Boolean),
@@ -15,22 +37,42 @@ export async function synchronizeMarketData({
   maxPages = Math.max(1, Number(env.MARKET_SYNC_MAX_PAGES) || 1000),
   now = () => new Date(),
 } = {}) {
-  if (synchronizationRunning) return { skipped: true, reason: 'already-running', recordsFetched: 0, recordsUpserted: 0 };
+  const emptySummary = { totalFetched: 0, validRecords: 0, invalidRecords: 0, insertedRecords: 0, updatedRecords: 0, unchangedRecords: 0, failedRecords: 0, providerFailures: 0, invalidReasons: {}, providerFailureReasons: {} };
+  if (synchronizationRunning) return { skipped: true, reason: 'already-running', syncStatus: 'SKIPPED', ...emptySummary };
   synchronizationRunning = true;
-  let recordsFetched = 0;
-  let recordsUpserted = 0;
+  const summary = { ...emptySummary };
   const lastFetchedAt = now();
   try {
     for (const commodity of commodities) for (const state of states) {
       let offset = 0;
       for (let page = 0; page < maxPages; page += 1) {
-        const result = await fetchPage({ commodity, state, limit: Math.min(pageSize, MAX_API_LIMIT), offset });
+        let result;
+        try { result = await fetchPage({ commodity, state, limit: Math.min(pageSize, MAX_API_LIMIT), offset }); }
+        catch (error) {
+          summary.providerFailures += 1;
+          const reason = providerFailureReason(error);
+          summary.providerFailureReasons[reason] = (summary.providerFailureReasons[reason] ?? 0) + 1;
+          break;
+        }
         const records = result.records ?? [];
-        if (records.length === 0) break;
-        recordsFetched += records.length;
+        const pageRecordCount = Number.isInteger(result.fetchedRecordCount) && result.fetchedRecordCount >= records.length ? result.fetchedRecordCount : records.length;
+        if (pageRecordCount === 0) break;
+        summary.totalFetched += pageRecordCount;
+        summary.invalidRecords += Number(result.providerInvalidRecordCount ?? 0);
+        for (const [reason, count] of Object.entries(result.providerInvalidReasons ?? {})) {
+          if (/^[A-Z_]+$/.test(reason) && Number.isInteger(count) && count > 0) summary.invalidReasons[reason] = (summary.invalidReasons[reason] ?? 0) + count;
+        }
         const operationsByKey = new Map();
         for (const record of records) {
-          const normalized = normalizeMarketRecord(record, lastFetchedAt);
+          let normalized;
+          try { normalized = normalizeMarketRecord(record, lastFetchedAt); }
+          catch (error) {
+            summary.invalidRecords += 1;
+            const reason = rejectionReason(error);
+            summary.invalidReasons[reason] = (summary.invalidReasons[reason] ?? 0) + 1;
+            continue;
+          }
+          summary.validRecords += 1;
           const { state: rowState, district, market, commodity: rowCommodity, variety, grade, arrivalDate, ...values } = normalized;
           const key = [rowState, district, market, rowCommodity, variety, grade, arrivalDate.toISOString()].join('|');
           operationsByKey.set(key, { updateOne: {
@@ -41,15 +83,30 @@ export async function synchronizeMarketData({
         }
         const operations = [...operationsByKey.values()];
         if (operations.length) {
-          const result = await model.bulkWrite(operations, { ordered: false });
-          recordsUpserted += result.upsertedCount + result.modifiedCount;
+          try {
+            const result = await model.bulkWrite(operations, { ordered: false });
+            Object.assign(summary, Object.fromEntries(Object.entries(getWriteCounts(result)).map(([key, value]) => [key, summary[key] + value])));
+          } catch (error) {
+            const partial = getWriteCounts(error?.result ?? error?.writeResult ?? {});
+            Object.assign(summary, Object.fromEntries(Object.entries(partial).map(([key, value]) => [key, summary[key] + value])));
+            const writeErrors = error?.writeErrors?.length ?? error?.result?.getWriteErrors?.().length ?? 0;
+            summary.failedRecords += Math.max(writeErrors, operations.length - partial.insertedRecords - partial.updatedRecords - partial.unchangedRecords);
+          }
         }
-        if (records.length < Math.min(pageSize, MAX_API_LIMIT) || (Number.isFinite(result.total) && offset + records.length >= result.total)) break;
-        offset += records.length;
+        if (pageRecordCount < Math.min(pageSize, MAX_API_LIMIT) || (Number.isFinite(result.total) && offset + pageRecordCount >= result.total)) break;
+        offset += pageRecordCount;
       }
     }
     await stateModel.findOneAndUpdate({ key: 'market' }, { lastSynchronizationAt: lastFetchedAt }, { upsert: true, new: true });
-    return { skipped: false, recordsFetched, recordsUpserted, lastFetchedAt };
+    const wroteAny = summary.insertedRecords + summary.updatedRecords + summary.unchangedRecords > 0;
+    const partial = summary.invalidRecords > 0 || summary.failedRecords > 0 || summary.providerFailures > 0;
+    const syncStatus = !wroteAny && summary.providerFailures > 0 ? 'FAILED' : partial ? 'PARTIAL_SUCCESS' : 'SUCCESS';
+    return {
+      skipped: false, ...summary, syncStatus, lastFetchedAt,
+      // Compatibility aliases retained for existing CLI consumers.
+      recordsFetched: summary.totalFetched,
+      recordsUpserted: summary.insertedRecords + summary.updatedRecords,
+    };
   } finally { synchronizationRunning = false; }
 }
 

@@ -12,7 +12,7 @@ export async function connectDB() {
     await mongoose.connect(MONGODB_URI);
     console.info('MongoDB connected');
   } catch (error) {
-    console.error('MongoDB connection failed:', error.message);
+    console.error('MongoDB connection failed');
     throw error;
   }
 }

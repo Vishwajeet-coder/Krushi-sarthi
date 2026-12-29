@@ -12,7 +12,7 @@ export async function getEligibleMarkets(req, res, next) {
 async function getOptions(kind, req, res, next) {
   try {
     const values = await listMarketOptions(kind, req.query);
-    const label = kind === 'states' ? 'states' : kind === 'districts' ? 'districts' : 'crops';
+    const label = kind;
     res.status(200).json(new ApiResponse(200, values.length ? `${label} retrieved successfully` : `No ${label} found`, { [kind]: values, count: values.length }));
   } catch (error) { next(error); }
 }
@@ -20,3 +20,5 @@ async function getOptions(kind, req, res, next) {
 export const getMarketStates = (req, res, next) => getOptions('states', req, res, next);
 export const getMarketDistricts = (req, res, next) => getOptions('districts', req, res, next);
 export const getMarketCrops = (req, res, next) => getOptions('crops', req, res, next);
+export const getMarketGrades = (req, res, next) => getOptions('grades', req, res, next);
+export const getMarketVarieties = (req, res, next) => getOptions('varieties', req, res, next);

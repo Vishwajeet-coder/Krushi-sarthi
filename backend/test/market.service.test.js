@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getMarketPrices } from '../src/services/market.service.js';
+import { fetchAgmarknetPage, getMarketPrices } from '../src/services/market.service.js';
 
 const env = { AGMARKNET_API_KEY: 'test-key', AGMARKNET_RESOURCE_ID: 'test-resource' };
 function jsonResponse(payload, status = 200) {
@@ -24,6 +24,18 @@ test('requests filters safely and normalizes records and prices', async () => {
   assert.equal(result.records[0].pricesInrPerKg.modal, 65);
   assert.equal(result.records[0].reportDate, '22/12/2026');
   assert.equal(result.records[0].grade, 'FAQ');
+});
+
+test('keeps valid provider rows and reports malformed rows without losing raw page size', async () => {
+  const valid = { commodity: 'Pomegranate', variety: 'Bhagwa', grade: 'FAQ', market: 'Pune', state: 'Maharashtra', district: 'Pune', arrival_date: '01/01/2026', min_price: '5000', max_price: '7000', modal_price: '6000' };
+  const result = await fetchAgmarknetPage({ commodity: 'Pomegranate', limit: 2 }, {
+    env: { AGMARKNET_API_KEY: 'placeholder', AGMARKNET_RESOURCE_ID: 'resource' },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ total: 3, records: [valid, { ...valid, modal_price: 'invalid' }] }) }),
+  });
+  assert.equal(result.records.length, 1);
+  assert.equal(result.fetchedRecordCount, 2);
+  assert.equal(result.providerInvalidRecordCount, 1);
+  assert.deepEqual(result.providerInvalidReasons, { INVALID_PRICE: 1 });
 });
 
 test('rejects invalid pagination before making a request', async () => {

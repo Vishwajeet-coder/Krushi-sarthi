@@ -12,8 +12,8 @@ export function startMarketSyncJob({ env = process.env, sync = synchronizeMarket
     try {
       const result = await sync();
       console.info('Scheduled market synchronization completed', result);
-    } catch (error) {
-      console.error('Scheduled market synchronization failed:', error.message);
+    } catch {
+      console.error('Scheduled market synchronization failed');
     }
   }, { timezone: 'Asia/Kolkata', noOverlap: true });
   console.info(`Market synchronization scheduled (${expression}, Asia/Kolkata)`);

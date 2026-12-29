@@ -43,7 +43,7 @@ test('aggregation keeps the latest row per identity, counts distinct report date
   });
   assert.deepEqual(pipeline[2].$group.reportDates, { $addToSet: '$arrivalDate' });
   assert.deepEqual(pipeline[3].$project.availableReportDateCount, { $size: '$reportDates' });
-  assert.deepEqual(pipeline[3].$project.freshnessStatus.$cond[0], { $gte: ['$latestRecord.arrivalDate', new Date('2026-12-26T12:00:00.000Z')] });
+  assert.deepEqual(pipeline[3].$project.freshnessStatus.$cond[2].$cond[0], { $gte: ['$latestRecord.arrivalDate', new Date('2026-12-26T12:00:00.000Z')] });
   assert.equal(pipeline[4].$facet.results[0].$match.freshnessStatus, 'FRESH');
 });
 
@@ -88,6 +88,16 @@ test('option endpoints query only MongoDB distinct values and sort results', asy
   assert.equal(calls[0].filter.state.$regex, '^Maharashtra$');
   assert.deepEqual(values, ['Nashik', 'Pune']);
   await assert.rejects(listMarketOptions('districts', {}, model), /state is required/);
+});
+
+test('grade and variety discovery applies optional commodity and geography filters', async () => {
+  const calls = [];
+  const model = { distinct: async (field, filter) => { calls.push({ field, filter }); return field === 'grade' ? ['FAQ', 'Local'] : ['Other', 'Bhagwa']; } };
+  assert.deepEqual(await listMarketOptions('grades', { commodity: 'Pomegranate', state: 'Maharashtra', market: 'Pune' }, model), ['FAQ', 'Local']);
+  assert.deepEqual(await listMarketOptions('varieties', { commodity: 'Pomegranate', district: 'Pune' }, model), ['Bhagwa', 'Other']);
+  assert.equal(calls[0].field, 'grade');
+  assert.equal(calls[0].filter.state.$regex, '^Maharashtra$');
+  assert.equal(calls[1].field, 'variety');
 });
 
 test('comparison market query reuses discovery filters without page truncation', async () => {

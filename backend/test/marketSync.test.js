@@ -38,8 +38,63 @@ test('sync paginates to exhaustion, caps API page size and collapses duplicate d
   assert.deepEqual(calls.map(({ limit, offset }) => [limit, offset]), [[2, 0], [2, 2]]);
   assert.equal(writes[0].length, 1);
   assert.equal(writes[0][0].updateOne.upsert, true);
-  assert.equal(result.recordsFetched, 3);
-  assert.equal(result.recordsUpserted, 2);
+  assert.equal(result.totalFetched, 3);
+  assert.equal(result.validRecords, 3);
+  assert.equal(result.insertedRecords, 2);
+  assert.equal(result.syncStatus, 'SUCCESS');
+});
+
+test('sync stores valid rows from a mixed page and counts sanitized invalid records without changing offsets', async () => {
+  const calls = [];
+  const written = [];
+  const malformed = record({ arrival_date: '31/02/2026' });
+  const result = await synchronizeMarketData({
+    env: {}, commodities: ['Pomegranate'], states: ['Maharashtra'], pageSize: 2,
+    fetchPage: async (query) => {
+      calls.push(query);
+      return calls.length === 1
+        ? { records: [record(), malformed], total: 3 }
+        : { records: [record({ arrival_date: '23/12/2026' })], total: 3 };
+    },
+    model: { bulkWrite: async (operations) => { written.push(operations); return { upsertedCount: operations.length, modifiedCount: 0 }; } },
+    stateModel: { findOneAndUpdate: async () => ({}) },
+  });
+  assert.deepEqual(calls.map(({ offset }) => offset), [0, 2]);
+  assert.equal(written.length, 2);
+  assert.equal(written[0].length, 1);
+  assert.equal(result.totalFetched, 3);
+  assert.equal(result.validRecords, 2);
+  assert.equal(result.invalidRecords, 1);
+  assert.deepEqual(result.invalidReasons, { INVALID_ARRIVAL_DATE: 1 });
+  assert.equal(result.insertedRecords, 2);
+  assert.equal(result.syncStatus, 'PARTIAL_SUCCESS');
+});
+
+test('sync separates inserted, updated, unchanged and failed write records', async () => {
+  const result = await synchronizeMarketData({
+    env: {}, commodities: ['Pomegranate'], states: ['Maharashtra'],
+    fetchPage: async () => ({ records: [record(), record({ arrival_date: '23/12/2026' })], total: 2 }),
+    model: { bulkWrite: async () => ({ upsertedCount: 1, modifiedCount: 0, matchedCount: 1 }) },
+    stateModel: { findOneAndUpdate: async () => ({}) },
+  });
+  assert.equal(result.insertedRecords, 1);
+  assert.equal(result.updatedRecords, 0);
+  assert.equal(result.unchangedRecords, 1);
+  assert.equal(result.failedRecords, 0);
+});
+
+test('provider page failure returns sanitized failed summary and keeps already stored rows', async () => {
+  const result = await synchronizeMarketData({
+    env: {}, commodities: ['Pomegranate'], states: ['Maharashtra'],
+    fetchPage: async () => { throw new Error('HTTP 503 https://private.example/path?token=secret'); },
+    model: { bulkWrite: async () => assert.fail('no page rows should be written') },
+    stateModel: { findOneAndUpdate: async () => ({}) },
+  });
+  assert.equal(result.syncStatus, 'FAILED');
+  assert.equal(result.providerFailures, 1);
+  assert.deepEqual(result.providerFailureReasons, { PROVIDER_HTTP_FAILURE: 1 });
+  assert.equal(JSON.stringify(result).includes('secret'), false);
+  assert.equal(result.totalFetched, 0);
 });
 
 test('sync stops at an empty page and never exceeds the provider limit', async () => {

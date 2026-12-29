@@ -26,13 +26,23 @@ const dependencies = ({ markets = [market('Market A')], prices = {}, transport =
     if (transport[destinationMarket]) return transport[destinationMarket];
     return { status: 'AVAILABLE', source: 'STORED_ESTIMATE', totalCost: 100, ratePerKg: 1, minimumCharge: 0, rateSource: 'verified route table', isEstimated: false };
   },
+  resolveCosts: async (body) => {
+    const stored = configRows.find((row) => !row.destinationMarket || row.destinationMarket === body.destinationMarket) ?? {};
+    const fields = ['sortingRate', 'boxCapacity', 'costPerBox', 'loadingCost', 'unloadingCost', 'fixedMarketCharges', 'marketChargePercentage', 'otherExpenses'];
+    const costs = Object.fromEntries(fields.map((field) => [field, body[field] ?? stored[field] ?? (field === 'boxCapacity' ? undefined : 0)]));
+    costs.preDispatchLossPercentage = body.preDispatchLossPercentage ?? stored.preDispatchLossPercentage ?? 0;
+    costs.transitLossPercentage = body.transitLossPercentage ?? body.lossPercentage ?? stored.transitLossPercentage ?? stored.lossPercentage ?? 0;
+    costs.lossPercentage = costs.transitLossPercentage;
+    if (costs.boxCapacity === undefined) throw Object.assign(new Error('A selling cost configuration is missing or incomplete'), { isOperational: true });
+    return { costs, costConfigurationSource: 'TEST_CONFIGURATION' };
+  },
   forecast: async (query) => {
     if (query.market === failMarket) throw new Error('mock failure');
     const result = prices[query.market] ?? { expected: 70, lower: 52, upper: 80, observations: 10, reliability: 'EVALUATED' };
     return {
       dataAvailabilityStatus: result.status ?? 'SUFFICIENT_HISTORY',
       estimatedBaselinePrice: result.status && result.status !== 'SUFFICIENT_HISTORY' ? null : { amount: result.expected, method: 'WEIGHTED_MOVING_AVERAGE_BASELINE' },
-      uncertainty: { method: result.scenarioMethod ?? 'ROLLING_BACKTEST_WMA_ABSOLUTE_ERROR_ENVELOPE', lowerPrice: result.lower, upperPrice: result.upper, label: 'test scenario' },
+      uncertainty: { method: result.scenarioMethod ?? 'BACKTEST_ERROR_RANGE', lowerPrice: result.lower, upperPrice: result.upper, label: 'test scenario' },
       priceTrend: result.trend ?? 'STABLE', coefficientOfVariationPercent: 4,
       observationCount: result.observations, latestReportDate: new Date('2026-01-01T00:00:00Z'),
       forecastHorizonDays: query.daysAhead ?? 2,
@@ -49,7 +59,8 @@ const dependencies = ({ markets = [market('Market A')], prices = {}, transport =
 
 test('classifies all decision outcomes and handles equal income', () => {
   const shared = { localAgentIncome: 5000, minimumGainPercentage: 5 };
-  assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 6000, downsideNetIncome: 5000, downsideSupported: true }), 'APMC_PREFERRED');
+  assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 6000, downsideNetIncome: 5000, downsideSupported: true, downsideEvidenceStatus: 'BACKTEST_ERROR_RANGE' }), 'APMC_PREFERRED');
+  assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 6000, downsideNetIncome: 5000, downsideSupported: true, downsideEvidenceStatus: 'HISTORICAL_SCENARIO_ONLY' }), 'HIGHER_RETURN_WITH_RISK');
   assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 4900, downsideNetIncome: 4500, downsideSupported: true }), 'LOCAL_PREFERRED');
   assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 5100, downsideNetIncome: 4800, downsideSupported: true }), 'LOW_GAIN');
   assert.equal(classifyMarketDecision({ ...shared, expectedNetIncome: 6000, downsideNetIncome: 4800, downsideSupported: true }), 'HIGHER_RETURN_WITH_RISK');
@@ -110,6 +121,17 @@ test('percentage charges recalculate in downside and upside scenarios', async ()
   assert.equal(chosen.recommendation, 'HIGHER_RETURN_WITH_RISK');
 });
 
+test('historical-only scenarios show estimated incomes but cannot produce APMC_PREFERRED', async () => {
+  const result = await compareSellingOptions(request, dependencies({ prices: {
+    'Market A': { expected: 70, lower: 65, upper: 75, scenarioMethod: 'HISTORICAL_SCENARIO_ONLY', reliability: 'INSUFFICIENT_HISTORY' },
+  } }));
+  assert.equal(result.marketsEvaluated, 1);
+  assert.equal(result.rankedMarkets[0].expectedNetIncome, 6900);
+  assert.equal(result.rankedMarkets[0].riskEvidenceStatus, 'HISTORICAL_SCENARIO_ONLY');
+  assert.equal(result.rankedMarkets[0].recommendation, 'HIGHER_RETURN_WITH_RISK');
+  assert.equal(result.bestSupportedDownside, null);
+});
+
 test('uses per-market farmer overrides including an explicit zero transport quote', async () => {
   const result = await compareSellingOptions({
     ...request,
@@ -118,6 +140,27 @@ test('uses per-market farmer overrides including an explicit zero transport quot
   assert.equal(result.comparisonMode, 'ESTIMATE');
   assert.equal(result.rankedMarkets[0].costs.expenses.transportation.amount, 0);
   assert.equal(result.rankedMarkets[0].costs.expenses.sorting.amount, 100);
+});
+
+test('uses resolved stored and farmer pre-dispatch loss before calculating per-kg freight', async () => {
+  let freightQuantity;
+  const deps = dependencies({ configRows: [{ ...config, preDispatchLossPercentage: 10, lossPercentage: 20 }] });
+  const getTransport = deps.getTransport;
+  deps.getTransport = async (args) => { freightQuantity = args.quantityKg; return getTransport(args); };
+  const result = await compareSellingOptions(request, deps);
+  assert.equal(freightQuantity, 90);
+  assert.equal(result.rankedMarkets[0].costs.produce.harvestedQuantityKg, 100);
+  assert.equal(result.rankedMarkets[0].costs.produce.dispatchedQuantityKg, 90);
+  assert.equal(result.rankedMarkets[0].costs.produce.saleableQuantityKg, 72);
+});
+
+test('farmer zero loss overrides stored losses and manual quotation remains authoritative', async () => {
+  let freightQuantity;
+  const deps = dependencies({ configRows: [{ ...config, preDispatchLossPercentage: 10, lossPercentage: 20 }] });
+  deps.getTransport = async (args) => { freightQuantity = args.quantityKg; return { status: 'AVAILABLE', source: 'MANUAL', totalCost: args.transportQuotation, rateSource: 'Farmer-entered quotation', isEstimated: false }; };
+  const result = await compareSellingOptions({ ...request, costOverridesByMarket: { 'Market A': { preDispatchLossPercentage: 0, lossPercentage: 0, transportQuotation: 333 } } }, deps);
+  assert.equal(freightQuantity, 100);
+  assert.equal(result.rankedMarkets[0].costs.expenses.transportation.amount, 333);
 });
 
 test('labels explicitly enabled demo transport results as simulation', async () => {

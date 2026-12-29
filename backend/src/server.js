@@ -12,8 +12,8 @@ async function startServer() {
     app.listen(port, () => {
       console.info(`Krushi Sarthi API listening on port ${port}`);
     });
-  } catch (error) {
-    console.error('Server startup failed:', error.message);
+  } catch {
+    console.error('Server startup failed');
     process.exitCode = 1;
   }
 }

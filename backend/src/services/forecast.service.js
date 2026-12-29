@@ -5,6 +5,7 @@ import {
   linearRegressionForecast, normalizeHistoricalObservations, simpleMovingAverage,
   standardDeviation, weightedMovingAverage,
 } from './forecast.utils.js';
+import { getMarketFreshness } from './marketFreshness.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FILTER_FIELDS = ['commodity', 'state', 'district', 'market', 'variety', 'grade'];
@@ -70,7 +71,7 @@ function errorEnvelope(baselinePrice, backtest, historicalMin, historicalMax) {
     const errors = [...wma.absoluteErrors].sort((left, right) => left - right);
     const p90AbsoluteError = errors[Math.ceil(errors.length * 0.9) - 1];
     return {
-      method: 'ROLLING_BACKTEST_WMA_ABSOLUTE_ERROR_ENVELOPE',
+      method: 'BACKTEST_ERROR_RANGE',
       lowerPrice: Math.max(0, baselinePrice - p90AbsoluteError),
       upperPrice: baselinePrice + p90AbsoluteError,
       historicalBacktestCount: errors.length,
@@ -148,11 +149,15 @@ export async function estimateMarketPrice(query = {}, {
     invalidRecordCount: invalidCount,
     earliestReportDate: coverage.earliestReportDate,
     latestReportDate: coverage.latestReportDate,
+    ...getMarketFreshness(coverage.latestReportDate, { env, now }),
+    historicalObservationCount: observationCount,
     expectedSellingDate: targetDate,
     forecastHorizonDays,
     dataAvailabilityStatus,
     forecastMethodUsed: 'WEIGHTED_MOVING_AVERAGE_BASELINE',
     backtesting: outputBacktest(backtest),
-    uncertainty: errorEnvelope(baselinePrice, backtest, historicalMinimumPrice, historicalMaximumPrice),
+    uncertainty: baselinePrice === null
+      ? { method: 'INSUFFICIENT_HISTORY', lowerPrice: null, upperPrice: null, historicalBacktestCount: 0, label: 'Insufficient historical observations to estimate a price scenario' }
+      : errorEnvelope(baselinePrice, backtest, historicalMinimumPrice, historicalMaximumPrice),
   };
 }

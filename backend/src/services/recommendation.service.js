@@ -1,5 +1,5 @@
 export function classifyMarketDecision({
-  localAgentIncome, expectedNetIncome, downsideNetIncome, downsideSupported,
+  localAgentIncome, expectedNetIncome, downsideNetIncome, downsideSupported, downsideEvidenceStatus,
   minimumGainPercentage = 5, dataAdequate = true,
 } = {}) {
   if (!dataAdequate || !Number.isFinite(localAgentIncome) || !Number.isFinite(expectedNetIncome)) return 'INSUFFICIENT_DATA';
@@ -7,7 +7,7 @@ export function classifyMarketDecision({
   const requiredGain = localAgentIncome * minimumGainPercentage / 100;
   const expectedGain = expectedNetIncome - localAgentIncome;
   if (expectedGain < requiredGain) return 'LOW_GAIN';
-  if (!downsideSupported || !Number.isFinite(downsideNetIncome)) return 'HIGHER_RETURN_WITH_RISK';
+  if (!downsideSupported || downsideEvidenceStatus !== 'BACKTEST_ERROR_RANGE' || !Number.isFinite(downsideNetIncome)) return 'HIGHER_RETURN_WITH_RISK';
   if (downsideNetIncome < localAgentIncome) return 'HIGHER_RETURN_WITH_RISK';
   return 'APMC_PREFERRED';
 }

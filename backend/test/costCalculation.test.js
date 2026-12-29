@@ -39,9 +39,26 @@ test('reports equal income when APMC net equals local offer', () => {
 test('applies produce loss once to saleable quantity and revenue', () => {
   const result = calculateSellingCosts({ ...base, lossPercentage: 10 }, manualTransport);
   assert.equal(result.directApmc.produce.lossQuantityKg, 100);
+  assert.equal(result.directApmc.produce.dispatchedQuantityKg, 1000);
   assert.equal(result.directApmc.produce.saleableQuantityKg, 900);
   assert.equal(result.directApmc.grossRevenue, 58500);
-  assert.equal(result.directApmc.expenses.packaging.boxesRequired, 45);
+  assert.equal(result.directApmc.expenses.packaging.boxesRequired, 50);
+});
+
+test('pre-dispatch loss reduces dispatched freight quantity while transit loss only reduces saleable quantity', async () => {
+  let freightQuantity;
+  const transportModel = { find: () => ({ sort() { return this; }, lean: async () => [{ ratePerKg: 2, minimumCharge: 0, rateSource: 'TEST', isEstimated: false }] }) };
+  const estimate = await estimateSellingCosts({
+    commodity: 'Pomegranate', quantity: 100, localOffer: 10, marketPrice: 20,
+    sourceDistrict: 'Pune', destinationMarket: 'Delhi', boxCapacity: 20, costPerBox: 5,
+    sortingRate: 0, loadingCost: 0, unloadingCost: 0, fixedMarketCharges: 0, marketChargePercentage: 0,
+    preDispatchLossPercentage: 10, transitLossPercentage: 20,
+  }, { configModel: { find: () => ({ sort() { return this; }, lean: async () => [] }) }, transportModel });
+  freightQuantity = estimate.directApmc.produce.dispatchedQuantityKg;
+  assert.equal(freightQuantity, 90);
+  assert.equal(estimate.directApmc.produce.saleableQuantityKg, 72);
+  assert.equal(estimate.directApmc.expenses.packaging.boxesRequired, 5);
+  assert.equal(estimate.directApmc.expenses.transportation.amount, 180);
 });
 
 test('uses percentage market charges and includes them in correct break-even formula', () => {

@@ -1,5 +1,6 @@
 import { MarketPrice } from '../models/MarketPrice.js';
 import { ApiError } from '../utils/ApiError.js';
+import { getMarketFreshness } from './marketFreshness.js';
 
 export const SEARCH_SCOPES = Object.freeze(['DISTRICT', 'STATE', 'MULTIPLE_STATES', 'ALL_INDIA']);
 
@@ -75,9 +76,8 @@ export function createEligibleMarketPipeline(query = {}, { env = process.env, no
   const page = positiveInteger(query.page, 'page', 1);
   const limit = positiveInteger(query.limit, 'limit', 20, 100);
   const includeStale = booleanQuery(query.includeStale, 'includeStale');
-  const freshnessDays = Number(env.MARKET_DATA_FRESHNESS_DAYS ?? 3);
-  if (!Number.isFinite(freshnessDays) || freshnessDays < 0) throw new Error('MARKET_DATA_FRESHNESS_DAYS must be a non-negative number');
-  const freshnessCutoff = new Date(now.getTime() - freshnessDays * 24 * 60 * 60 * 1000);
+  const freshness = getMarketFreshness(now, { env, now });
+  const freshnessCutoff = new Date(now.getTime() - freshness.freshnessThresholdDays * 24 * 60 * 60 * 1000);
 
   return [
     { $match: match },
@@ -101,7 +101,14 @@ export function createEligibleMarketPipeline(query = {}, { env = process.env, no
       unit: '$latestRecord.unit',
       latestReportDate: '$latestRecord.arrivalDate',
       availableReportDateCount: { $size: '$reportDates' },
-      freshnessStatus: { $cond: [{ $gte: ['$latestRecord.arrivalDate', freshnessCutoff] }, 'FRESH', 'STALE'] },
+      freshnessStatus: { $cond: [
+        { $eq: ['$latestRecord.arrivalDate', null] }, 'UNKNOWN',
+        { $cond: [{ $gte: ['$latestRecord.arrivalDate', freshnessCutoff] }, 'FRESH', 'STALE'] },
+      ] },
+      dataAgeDays: { $cond: [
+        { $eq: ['$latestRecord.arrivalDate', null] }, null,
+        { $max: [0, { $divide: [{ $subtract: [now, '$latestRecord.arrivalDate'] }, 86400000] }] },
+      ] },
     } },
     { $facet: {
       results: [
@@ -130,7 +137,7 @@ export async function findEligibleMarkets(query = {}, { model = MarketPrice, env
     page,
     limit,
     totalPages: Math.ceil(total / limit),
-    freshnessThresholdDays: Number(env.MARKET_DATA_FRESHNESS_DAYS ?? 3),
+    freshnessThresholdDays: getMarketFreshness(now, { env, now }).freshnessThresholdDays,
     includeStale: booleanQuery(query.includeStale, 'includeStale'),
   };
 }
@@ -145,15 +152,16 @@ export async function findAllEligibleMarkets(query = {}, { model = MarketPrice, 
 }
 
 export async function listMarketOptions(kind, query = {}, model = MarketPrice) {
-  const allowed = new Set(['state', 'district']);
+  const allowed = new Set(['commodity', 'state', 'district', 'market']);
   const unknown = Object.keys(query).find((key) => !allowed.has(key));
   if (unknown) throw new ApiError(400, `Unsupported query parameter: ${unknown}`);
   const match = {};
-  if (query.state !== undefined) match.state = escapedExact(text(query.state, 'state', { required: true }));
+  for (const key of ['commodity', 'state', 'district', 'market']) {
+    if (query[key] !== undefined) match[key] = escapedExact(text(query[key], key, { required: true }));
+  }
   if (kind === 'districts' && !query.state) throw new ApiError(400, 'state is required');
-  if (query.district !== undefined) match.district = escapedExact(text(query.district, 'district', { required: true }));
-  const field = { states: 'state', districts: 'districts', crops: 'commodity' }[kind];
+  const field = { states: 'state', districts: 'district', crops: 'commodity', grades: 'grade', varieties: 'variety' }[kind];
   if (!field) throw new Error(`Unsupported market option type: ${kind}`);
-  const values = await model.distinct(field === 'districts' ? 'district' : field, match);
-  return values.sort((left, right) => left.localeCompare(right));
+  const values = await model.distinct(field, match);
+  return values.filter((value) => typeof value === 'string' && value.trim()).sort((left, right) => left.localeCompare(right));
 }

@@ -107,6 +107,9 @@ test('forecast service returns an explicitly labelled WMA baseline and requested
   assert.equal(result.expectedSellingDate.toISOString(), '2026-01-09T00:00:00.000Z');
   assert.equal(result.observationCount, 7);
   assert.equal(result.dataAvailabilityStatus, 'SUFFICIENT_HISTORY');
+  assert.equal(result.freshnessStatus, 'FRESH');
+  assert.equal(result.historicalObservationCount, 7);
+  assert.equal(result.dataAgeDays, 1);
 });
 
 test('forecast service returns insufficient history instead of fabricating a baseline', async () => {
@@ -114,7 +117,20 @@ test('forecast service returns insufficient history instead of fabricating a bas
   const result = await estimateMarketPrice(query, { model, env: {}, now: new Date('2026-01-08T00:00:00Z') });
   assert.equal(result.dataAvailabilityStatus, 'INSUFFICIENT_HISTORY');
   assert.equal(result.estimatedBaselinePrice, null);
-  assert.equal(result.uncertainty.method, 'HISTORICAL_SCENARIO_ONLY');
+  assert.equal(result.uncertainty.method, 'INSUFFICIENT_HISTORY');
+});
+
+test('forecast freshness uses report dates and reports stale and unknown states', async () => {
+  const datedRows = (date) => [{ date: new Date(date), modalPrice: 6500, unit: 'INR per quintal' }];
+  const buildModel = (observations) => ({ aggregate: () => ({ allowDiskUse() { return this; }, exec: async () => [{ observations }] }) });
+  const stale = await estimateMarketPrice(query, { model: buildModel(datedRows('2026-01-01T00:00:00Z')), env: { MARKET_DATA_FRESHNESS_DAYS: '3' }, now: new Date('2026-01-10T00:00:00Z') });
+  assert.equal(stale.freshnessStatus, 'STALE');
+  assert.equal(stale.dataAgeDays, 9);
+  assert.equal(stale.latestReportDate.toISOString(), '2026-01-01T00:00:00.000Z');
+  const unknown = await estimateMarketPrice(query, { model: buildModel([]), now: new Date('2026-01-10T00:00:00Z') });
+  assert.equal(unknown.freshnessStatus, 'UNKNOWN');
+  assert.equal(unknown.dataAgeDays, null);
+  assert.equal(unknown.historicalObservationCount, 0);
 });
 
 test('forecast validates missing scope fields, grade inputs and horizon', async () => {

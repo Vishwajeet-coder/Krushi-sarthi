@@ -107,12 +107,24 @@ export async function fetchAgmarknetPage(query = {}, options = {}) {
   if (!payload || !Array.isArray(payload.records)) {
     throw new ApiError(502, 'AGMARKNET response did not contain a records array');
   }
+  const records = [];
+  const invalidReasons = {};
+  for (const record of payload.records) {
+    try { records.push(normalizeRecord(record)); }
+    catch (error) {
+      const reason = /structure/i.test(error.message) ? 'INVALID_RECORD_STRUCTURE' : 'INVALID_PRICE';
+      invalidReasons[reason] = (invalidReasons[reason] ?? 0) + 1;
+    }
+  }
   return {
     total: Number(payload.total) || 0,
-    count: payload.records.length,
+    count: records.length,
+    fetchedRecordCount: payload.records.length,
+    providerInvalidRecordCount: payload.records.length - records.length,
+    providerInvalidReasons: invalidReasons,
     limit,
     offset,
-    records: payload.records.map(normalizeRecord),
+    records,
   };
 }
 

@@ -25,13 +25,17 @@ export function calculateSellingCosts(input, transport = { status: 'MISSING_COST
   const unloadingCost = number(input.unloadingCost, 'unloadingCost');
   const fixedMarketCharges = number(input.fixedMarketCharges, 'fixedMarketCharges');
   const marketChargePercentage = number(input.marketChargePercentage, 'marketChargePercentage', { max: 100, exclusiveMax: true });
-  const lossPercentage = number(input.lossPercentage, 'lossPercentage', { max: 100, exclusiveMax: true });
+  const preDispatchLossPercentage = number(input.preDispatchLossPercentage, 'preDispatchLossPercentage', { max: 100, exclusiveMax: true });
+  // Backward compatibility: legacy lossPercentage means post-dispatch transit loss.
+  const transitLossPercentage = number(input.transitLossPercentage ?? input.lossPercentage, input.transitLossPercentage === undefined ? 'lossPercentage' : 'transitLossPercentage', { max: 100, exclusiveMax: true });
   const otherExpenses = number(input.otherExpenses, 'otherExpenses');
 
   const localIncome = money(quantity * localOffer);
-  const lossQuantity = quantityPrecision(quantity * lossPercentage / 100);
-  const saleableQuantity = quantityPrecision(quantity - lossQuantity);
-  const boxesRequired = Math.ceil(saleableQuantity / boxCapacity);
+  const preDispatchLossQuantity = quantityPrecision(quantity * preDispatchLossPercentage / 100);
+  const dispatchedQuantity = quantityPrecision(quantity - preDispatchLossQuantity);
+  const transitLossQuantity = quantityPrecision(dispatchedQuantity * transitLossPercentage / 100);
+  const saleableQuantity = quantityPrecision(dispatchedQuantity - transitLossQuantity);
+  const boxesRequired = Math.ceil(dispatchedQuantity / boxCapacity);
   const sortingCost = money(quantity * sortingRate);
   const packagingCost = money(boxesRequired * costPerBox);
   const grossRevenue = money(saleableQuantity * marketPrice);
@@ -55,7 +59,17 @@ export function calculateSellingCosts(input, transport = { status: 'MISSING_COST
     directApmc: {
       status: transportAvailable ? 'ESTIMATED' : 'MISSING_TRANSPORT_COST',
       marketPricePerKg: marketPrice,
-      produce: { harvestedQuantityKg: quantity, lossPercentage, lossQuantityKg: lossQuantity, saleableQuantityKg: saleableQuantity },
+      produce: {
+        harvestedQuantityKg: quantity,
+        preDispatchLossPercentage,
+        preDispatchLossQuantityKg: preDispatchLossQuantity,
+        dispatchedQuantityKg: dispatchedQuantity,
+        transitLossPercentage,
+        lossPercentage: transitLossPercentage,
+        lossQuantityKg: quantityPrecision(quantity - saleableQuantity),
+        transitLossQuantityKg: transitLossQuantity,
+        saleableQuantityKg: saleableQuantity,
+      },
       grossRevenue,
       expenses: {
         sorting: { ratePerKg: sortingRate, amount: sortingCost },

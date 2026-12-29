@@ -23,8 +23,8 @@ try {
     },
   })), { ordered: false });
   console.info('Inserted or updated demo transport rates. These values are not verified real rates.');
-} catch (error) {
-  console.error('Demo transport rate seed failed:', error.message);
+} catch {
+  console.error('Demo transport rate seed failed');
   process.exitCode = 1;
 } finally {
   if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
