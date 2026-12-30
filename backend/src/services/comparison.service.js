@@ -31,7 +31,7 @@ function validDate(value) {
 
 function parseRequest(body, env, now) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ApiError(400, 'Request body must be a JSON object');
-  const allowed = new Set(['commodity', 'variety', 'grade', 'quantity', 'localOffer', 'location', 'scope', 'states', 'expectedSellingDate', 'daysAhead', 'minimumGainPercentage', 'costOverridesByMarket', 'sortBy', 'page', 'limit', 'allowDemoRates']);
+  const allowed = new Set(['commodity', 'variety', 'grade', 'quantity', 'localOffer', 'location', 'scope', 'states', 'expectedSellingDate', 'daysAhead', 'minimumGainPercentage', 'costOverridesByMarket', 'manualMarketPricesByMarket', 'sortBy', 'page', 'limit', 'allowDemoRates']);
   const unknown = Object.keys(body).find((field) => !allowed.has(field));
   if (unknown) throw new ApiError(400, `Unsupported input field: ${unknown}`);
   const commodity = text(body.commodity, 'commodity');
@@ -79,7 +79,16 @@ function parseRequest(body, env, now) {
       if (['lossPercentage', 'preDispatchLossPercentage', 'transitLossPercentage', 'marketChargePercentage'].includes(field) && value >= 100) throw new ApiError(400, `${key}.${field} must be less than 100`);
     }
   }
-  return { commodity, variety, grade, quantity, localOffer, location: { state, district }, scope, states, expectedSellingDate, daysAhead, minimumGainPercentage, sortBy, page, limit, allowDemoRates, costOverridesByMarket };
+  const manualMarketPricesByMarket = body.manualMarketPricesByMarket ?? {};
+  if (!manualMarketPricesByMarket || typeof manualMarketPricesByMarket !== 'object' || Array.isArray(manualMarketPricesByMarket)) throw new ApiError(400, 'manualMarketPricesByMarket must be an object keyed by market');
+  for (const [key, quote] of Object.entries(manualMarketPricesByMarket)) {
+    if (!key.trim() || !quote || typeof quote !== 'object' || Array.isArray(quote)) throw new ApiError(400, 'Each manual market price must be a named object');
+    const badField = Object.keys(quote).find((field) => !['price', 'unit'].includes(field));
+    if (badField) throw new ApiError(400, `Unsupported manual market price field: ${badField}`);
+    finiteNumber(quote.price, `${key}.price`);
+    if (!['INR per kg', 'INR per quintal'].includes(quote.unit)) throw new ApiError(400, `${key}.unit must be INR per kg or INR per quintal`);
+  }
+  return { commodity, variety, grade, quantity, localOffer, location: { state, district }, scope, states, expectedSellingDate, daysAhead, minimumGainPercentage, sortBy, page, limit, allowDemoRates, costOverridesByMarket, manualMarketPricesByMarket };
 }
 
 function makeEligibleQuery(input) {
@@ -93,6 +102,31 @@ function makeEligibleQuery(input) {
 function getMarketOverrides(overrides, market) {
   const fullKey = `${market.state}|${market.district}|${market.market}`;
   return overrides[fullKey] ?? overrides[market.market] ?? {};
+}
+
+function getManualQuote(quotes, market) {
+  const fullKey = `${market.state}|${market.district}|${market.market}`;
+  return quotes[fullKey] ?? quotes[market.market] ?? null;
+}
+
+function pricePerKg(price, unit) {
+  if (!Number.isFinite(price) || price < 0) return null;
+  if (unit === 'INR per kg') return price;
+  if (unit === 'INR per quintal') return price / 100;
+  return null;
+}
+
+function missingCosts(market, missingInputs, localIncome, extra = {}) {
+  return {
+    status: 'MISSING_COSTS', comparisonMode: null, priceSource: null, forecastAvailable: false,
+    historicalObservationCount: market.availableReportDateCount ?? 0, latestReportDate: market.latestReportDate ?? null,
+    priceUsed: null, grossRevenue: null, totalExpenses: null, netIncome: null,
+    breakEvenPrice: null, expectedGain: null, riskAssessmentAvailable: false,
+    missingInputs, warnings: [], localAgentIncome: localIncome,
+    market: market.market, state: market.state, district: market.district,
+    commodity: market.commodity, variety: market.variety, grade: market.grade,
+    ...extra,
+  };
 }
 
 async function mapWithConcurrency(items, maxConcurrency, operation) {
@@ -150,7 +184,13 @@ async function evaluateMarket(market, input, dependencies) {
   if (input.grade.toLocaleLowerCase('en-IN') !== String(market.grade).toLocaleLowerCase('en-IN')) {
     return { excluded: true, reason: 'INCOMPATIBLE_GRADE', market: market.market, state: market.state, district: market.district, actualGrade: market.grade, requestedGrade: input.grade };
   }
-  if (market.freshnessStatus !== 'FRESH') return { excluded: true, reason: 'STALE_MARKET_REPORT', market: market.market, state: market.state, district: market.district };
+  if (String(market.commodity).toLocaleLowerCase('en-IN') !== input.commodity.toLocaleLowerCase('en-IN')) return { excluded: true, reason: 'INCOMPATIBLE_COMMODITY', market: market.market, state: market.state, district: market.district };
+  if (input.variety && String(input.variety).toLocaleLowerCase('en-IN') !== String(market.variety).toLocaleLowerCase('en-IN')) return { excluded: true, reason: 'INCOMPATIBLE_VARIETY', market: market.market, state: market.state, district: market.district, actualVariety: market.variety, requestedVariety: input.variety };
+  const manualQuote = getManualQuote(input.manualMarketPricesByMarket, market);
+  const reportFreshness = getMarketFreshness(market.latestReportDate, { env: dependencies.env, now: dependencies.now });
+  if (reportFreshness.freshnessStatus !== 'FRESH' && !manualQuote) {
+    return { excluded: true, reason: 'STALE_MARKET_REPORT', status: 'STALE_MARKET_REPORT', market: market.market, state: market.state, district: market.district, latestReportDate: market.latestReportDate, missingInputs: ['manualMarketPricesByMarket quote (price and unit)'] };
+  }
   const overrides = getMarketOverrides(input.costOverridesByMarket, market);
   const costInput = {
     commodity: input.commodity, quantity: input.quantity, localOffer: input.localOffer, marketPrice: 0,
@@ -158,7 +198,15 @@ async function evaluateMarket(market, input, dependencies) {
     destinationState: market.state, destinationDistrict: market.district, destinationMarket: market.market,
     ...overrides,
   };
-  const resolvedCostConfiguration = await dependencies.resolveCosts(costInput, { requireCompleteCostInputs: true });
+  let resolvedCostConfiguration;
+  try { resolvedCostConfiguration = await dependencies.resolveCosts(costInput, { requireCompleteCostInputs: true }); }
+  catch (error) {
+    if (/cost configuration is missing or incomplete/i.test(error.message)) {
+      const missingInputs = error.missingFields ?? ['sortingRate', 'boxCapacity', 'costPerBox', 'loadingCost', 'unloadingCost', 'fixedMarketCharges', 'marketChargePercentage', 'otherExpenses', 'lossPercentage/transitLossPercentage'];
+      return missingCosts(market, missingInputs, input.quantity * input.localOffer, { status: 'MISSING_COSTS', reason: 'MISSING_SELLING_EXPENSES' });
+    }
+    throw error;
+  }
   const costConfig = resolvedCostConfiguration.costs;
   const dispatchedQuantity = input.quantity * (1 - costConfig.preDispatchLossPercentage / 100);
   const transportResult = await dependencies.getTransport({
@@ -168,31 +216,29 @@ async function evaluateMarket(market, input, dependencies) {
     transportQuotation: overrides.transportQuotation,
   });
   const travelDays = Number.isFinite(transportResult.travelTimeDays) && transportResult.travelTimeDays >= 0 ? Math.ceil(transportResult.travelTimeDays) : 0;
-  const forecast = await dependencies.forecast(forecastRequest(input, market, travelDays), { env: dependencies.env, now: dependencies.now });
-  const freshness = getMarketFreshness(forecast.latestReportDate, { env: dependencies.env, now: dependencies.now });
-  if (freshness.freshnessStatus !== 'FRESH') {
-    return { excluded: true, reason: 'STALE_MARKET_REPORT', market: market.market, state: market.state, district: market.district, latestReportDate: forecast.latestReportDate };
-  }
-  if (forecast.dataAvailabilityStatus !== 'SUFFICIENT_HISTORY' || !forecast.estimatedBaselinePrice) {
-    return {
-      excluded: true, reason: 'INSUFFICIENT_HISTORICAL_DATA', market: market.market, state: market.state,
-      district: market.district, grade: market.grade, observationCount: forecast.observationCount,
-      forecastReliability: forecast.backtesting?.status, transportStatus: transportResult.status,
-      latestReportDate: forecast.latestReportDate,
-    };
-  }
+  let forecast = null;
+  if (!manualQuote && reportFreshness.freshnessStatus === 'FRESH') forecast = await dependencies.forecast(forecastRequest(input, market, travelDays), { env: dependencies.env, now: dependencies.now });
+  const latestReportDate = forecast?.latestReportDate ?? market.latestReportDate;
+  const freshness = getMarketFreshness(latestReportDate, { env: dependencies.env, now: dependencies.now });
+  if (!manualQuote && freshness.freshnessStatus !== 'FRESH') return { excluded: true, reason: 'STALE_MARKET_REPORT', status: 'STALE_MARKET_REPORT', market: market.market, state: market.state, district: market.district, latestReportDate, missingInputs: ['manualMarketPricesByMarket quote (price and unit)'] };
+  const forecastAvailable = !manualQuote && forecast?.dataAvailabilityStatus === 'SUFFICIENT_HISTORY' && Number.isFinite(forecast?.estimatedBaselinePrice?.amount);
+  const comparisonMode = manualQuote ? 'MANUAL_MARKET_PRICE' : forecastAvailable ? 'FORECAST' : 'LATEST_REPORTED_PRICE';
+  const selectedPrice = manualQuote
+    ? pricePerKg(manualQuote.price, manualQuote.unit)
+    : forecastAvailable ? forecast.estimatedBaselinePrice.amount : pricePerKg(market.modalPrice, market.unit);
+  if (selectedPrice === null) return { excluded: true, reason: 'INVALID_PRICE_UNIT', status: 'INVALID_PRICE_UNIT', market: market.market, state: market.state, district: market.district, missingInputs: ['verified price unit (INR per kg or INR per quintal)'] };
   const demoRate = transportResult.source === 'STORED_ESTIMATE' && /\bDEMO\b/i.test(transportResult.rateSource ?? '');
   if (demoRate && !input.allowDemoRates) {
     return { excluded: true, reason: 'DEMO_TRANSPORT_RATE_REQUIRES_SIMULATION_MODE', market: market.market, state: market.state, district: market.district, rateSource: transportResult.rateSource };
   }
-  costInput.marketPrice = forecast.estimatedBaselinePrice.amount;
+  costInput.marketPrice = selectedPrice;
   const cost = await dependencies.estimateCosts(costInput, {
     transportResult, resolvedCosts: costConfig,
     resolvedConfigurationSource: resolvedCostConfiguration.costConfigurationSource,
     requireCompleteCostInputs: true,
   });
-  if (cost.directApmc.status !== 'ESTIMATED') return { excluded: true, reason: 'MISSING_TRANSPORT_COST', market: market.market, state: market.state, district: market.district, costs: cost.directApmc.expenses };
-  const scenario = forecast.uncertainty;
+  if (cost.directApmc.status !== 'ESTIMATED') return missingCosts(market, ['transportQuotation or stored route quotation'], cost.localAgent.income, { reason: 'MISSING_TRANSPORT_COST', comparisonMode, priceSource: manualQuote ? 'USER_PROVIDED' : forecastAvailable ? 'FORECAST' : 'AGMARKNET', forecastAvailable, historicalObservationCount: forecast?.observationCount ?? market.availableReportDateCount ?? 0, latestReportDate, priceUsed: selectedPrice, costs: cost.directApmc.expenses });
+  const scenario = forecastAvailable ? forecast.uncertainty : null;
   const scenarioAvailable = Number.isFinite(scenario?.lowerPrice) && Number.isFinite(scenario?.upperPrice) && scenario.lowerPrice >= 0 && scenario.upperPrice >= scenario.lowerPrice;
   const downside = scenarioAvailable ? reprice(cost, input, scenario.lowerPrice) : null;
   const upside = scenarioAvailable ? reprice(cost, input, scenario.upperPrice) : null;
@@ -201,18 +247,37 @@ async function evaluateMarket(market, input, dependencies) {
   const expectedNetIncome = cost.directApmc.netIncome;
   const expectedGain = expectedNetIncome - localIncome;
   const gainPercentage = localIncome > 0 ? (expectedGain / localIncome) * 100 : null;
-  const recommendation = classifyMarketDecision({
+  const recommendation = forecastAvailable ? classifyMarketDecision({
     localAgentIncome: localIncome, expectedNetIncome,
     downsideNetIncome: downside?.directApmc.netIncome,
     downsideSupported: statisticallySupported,
     downsideEvidenceStatus: statisticallySupported ? 'BACKTEST_ERROR_RANGE' : scenarioAvailable ? 'HISTORICAL_SCENARIO_ONLY' : 'INSUFFICIENT_HISTORY',
     minimumGainPercentage: input.minimumGainPercentage,
     dataAdequate: true,
-  });
+  }) : 'PRICE_COMPARISON_ONLY';
+  const warnings = comparisonMode === 'FORECAST' ? [] : [
+    manualQuote ? 'User-provided quotation; not stored as historical AGMARKNET data.' : 'Latest reported price is illustrative and is not a future forecast.',
+    'The actual selling price may change before arrival.',
+  ];
   return {
     market: market.market, state: market.state, district: market.district,
     commodity: market.commodity, variety: market.variety, grade: market.grade,
-    expectedPrice: forecast.estimatedBaselinePrice.amount,
+    status: forecastAvailable ? 'FORECAST_SUPPORTED' : 'PRICE_COMPARISON_ONLY',
+    comparisonMode,
+    priceSource: manualQuote ? 'USER_PROVIDED' : forecastAvailable ? 'FORECAST' : 'AGMARKNET',
+    forecastAvailable,
+    historicalObservationCount: forecast?.observationCount ?? market.availableReportDateCount ?? 0,
+    latestReportDate,
+    priceUsed: selectedPrice,
+    priceUnit: 'INR per kg',
+    grossRevenue: cost.directApmc.grossRevenue,
+    totalExpenses: cost.directApmc.expenses.totalSellingExpenses,
+    netIncome: expectedNetIncome,
+    breakEvenPrice: cost.directApmc.breakEvenSellingPricePerKg,
+    expectedGain,
+    riskAssessmentAvailable: forecastAvailable && statisticallySupported,
+    missingInputs: [], warnings,
+    expectedPrice: selectedPrice,
     expectedNetIncome,
     expectedGainComparedWithLocalAgent: expectedGain,
     gainPercentage,
@@ -226,20 +291,19 @@ async function evaluateMarket(market, input, dependencies) {
     breakEvenSellingPrice: cost.directApmc.breakEvenSellingPricePerKg,
     costs: cost.directApmc,
     localAgentIncome: localIncome,
-    priceTrend: forecast.priceTrend,
-    volatility: forecast.coefficientOfVariationPercent,
-    observationCount: forecast.observationCount,
-    latestReportDate: forecast.latestReportDate,
+    priceTrend: forecast?.priceTrend ?? null,
+    volatility: forecast?.coefficientOfVariationPercent ?? null,
+    observationCount: forecast?.observationCount ?? market.availableReportDateCount ?? 0,
     priceFreshnessStatus: freshness.freshnessStatus,
     dataAgeDays: freshness.dataAgeDays,
-    forecastHorizonDays: forecast.forecastHorizonDays,
-    expectedSellingDate: input.expectedSellingDate ?? new Date(new Date(forecast.latestReportDate).getTime() + input.daysAhead * 86400000),
-    expectedArrivalDate: forecast.expectedSellingDate,
+    forecastHorizonDays: forecast?.forecastHorizonDays ?? null,
+    expectedSellingDate: forecast ? input.expectedSellingDate ?? new Date(new Date(forecast.latestReportDate).getTime() + input.daysAhead * 86400000) : null,
+    expectedArrivalDate: forecast?.expectedSellingDate ?? null,
     travelTimeDays: transportResult.travelTimeDays ?? null,
     travelTimeStatus: Number.isFinite(transportResult.travelTimeDays) ? 'ESTIMATED' : 'UNAVAILABLE',
-    forecastMethod: forecast.forecastMethodUsed,
-    forecastReliability: forecast.backtesting?.status === 'EVALUATED' ? 'BACKTEST_EVALUATED' : 'INSUFFICIENT_BACKTEST_HISTORY',
-    backtesting: forecast.backtesting,
+    forecastMethod: forecast?.forecastMethodUsed ?? null,
+    forecastReliability: forecast?.backtesting?.status === 'EVALUATED' ? 'BACKTEST_EVALUATED' : forecastAvailable ? 'INSUFFICIENT_BACKTEST_HISTORY' : null,
+    backtesting: forecast?.backtesting ?? null,
     transportSource: transportResult.source,
     transportRateSource: transportResult.rateSource,
     isSimulation: demoRate,
@@ -265,6 +329,8 @@ export async function compareSellingOptions(body = {}, {
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('concurrency must be a positive integer');
   const processed = await mapWithConcurrency(candidates, Math.max(1, Math.min(8, concurrency)), (market) => evaluateMarket(market, input, { forecast, getTransport, estimateCosts, resolveCosts, env, now }));
   const evaluated = [];
+  const priceComparisons = [];
+  const missingCostsResults = [];
   const excluded = [];
   processed.forEach((item, index) => {
     if (item?.failed) excluded.push({
@@ -273,10 +339,14 @@ export async function compareSellingOptions(body = {}, {
       message: item.error.isOperational ? item.error.message : 'This market could not be evaluated due to a service error.',
     });
     else if (item.excluded) excluded.push(item);
-    else evaluated.push(item);
+    else if (item.status === 'MISSING_COSTS') missingCostsResults.push(item);
+    else if (item.comparisonMode === 'FORECAST') evaluated.push(item);
+    else priceComparisons.push(item);
   });
   const ranked = rankMarkets(evaluated, input.sortBy);
-  const overall = chooseOverallRecommendation(ranked);
+  const overall = ranked.length ? chooseOverallRecommendation(ranked) : priceComparisons.length
+    ? { classification: 'PRICE_COMPARISON_ONLY', market: null, state: null, district: null }
+    : chooseOverallRecommendation(ranked);
   const start = (input.page - 1) * input.limit;
   const pageMarkets = ranked.slice(start, start + input.limit);
   const highestExpectedReturn = [...evaluated].sort((a, b) => b.expectedNetIncome - a.expectedNetIncome)[0] ?? null;
@@ -295,7 +365,7 @@ export async function compareSellingOptions(body = {}, {
     },
     localAgentIncome,
     eligibleMarketCount: candidates.length,
-    marketsEvaluated: evaluated.length,
+    marketsEvaluated: evaluated.length + priceComparisons.length,
     marketsExcluded: excluded.length,
     totalRankedMarkets: ranked.length,
     page: input.page, limit: input.limit, totalPages: Math.ceil(ranked.length / input.limit), sortBy: input.sortBy,
@@ -304,10 +374,15 @@ export async function compareSellingOptions(body = {}, {
     overallRecommendation: recommendation,
     explanation: recommendation.explanation,
     rankedMarkets: pageMarkets,
+    priceComparisonMarkets: priceComparisons,
+    missingCostMarkets: missingCostsResults,
+    priceComparisonCount: priceComparisons.length,
+    forecastSupportedCount: evaluated.length,
+    missingCostsCount: missingCostsResults.length,
     excludedMarkets: excluded,
     missingDataWarnings: excluded.map((item) => ({ market: item.market, reason: item.reason, message: item.message ?? `Market excluded: ${item.reason}` })),
     comparisonMode: simulation ? 'SIMULATION' : 'ESTIMATE',
     simulationDisclaimer: simulation ? 'One or more results use DEMO transport data and are for simulation only.' : null,
-    estimateStatement: 'All market prices and net incomes are estimates based on stored historical data and entered or configured costs.',
+    estimateStatement: 'Forecast-supported results are based on sufficient stored historical data. Latest-reported-price and user-quotation results are illustrative price comparisons, not future forecasts.',
   };
 }

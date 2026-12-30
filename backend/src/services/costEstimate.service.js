@@ -38,7 +38,12 @@ export async function resolveSellingCostConfiguration(body = {}, {
     ? Object.hasOwn(body, field) || Object.hasOwn(body, 'transitLossPercentage') || typeof (config.transitLossPercentage ?? config.lossPercentage) === 'number'
     : Object.hasOwn(body, field) || (typeof config[field] === 'number' && Number.isFinite(config[field])));
   if (requireCompleteCostInputs && !allCostsKnown) {
-    throw new ApiError(422, 'A selling cost configuration is missing or incomplete; provide every missing cost override for this market');
+    const missingFields = COST_FIELDS.filter((field) => field === 'lossPercentage'
+      ? !Object.hasOwn(body, field) && !Object.hasOwn(body, 'transitLossPercentage') && typeof (config.transitLossPercentage ?? config.lossPercentage) !== 'number'
+      : !Object.hasOwn(body, field) && (typeof config[field] !== 'number' || !Number.isFinite(config[field])));
+    const error = new ApiError(422, 'A selling cost configuration is missing or incomplete; provide every missing cost override for this market');
+    error.missingFields = missingFields;
+    throw error;
   }
   const costs = {};
   for (const field of COST_FIELDS) costs[field] = Object.hasOwn(body, field) ? body[field] : (config[field] ?? (field === 'boxCapacity' ? undefined : 0));

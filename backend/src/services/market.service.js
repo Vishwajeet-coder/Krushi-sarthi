@@ -89,12 +89,17 @@ export async function fetchAgmarknetPage(query = {}, options = {}) {
       signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
     });
   } catch (error) {
-    if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+    const codes = [error?.code, error?.cause?.code].filter(Boolean);
+    if (error.name === 'TimeoutError' || error.name === 'AbortError' || codes.includes('ETIMEDOUT')) {
       throw new ApiError(504, 'AGMARKNET request timed out');
     }
-    throw new ApiError(502, 'Could not reach the AGMARKNET service');
+    if (codes.some((code) => ['ENOTFOUND', 'EAI_AGAIN', 'ENODATA'].includes(code))) throw new ApiError(502, 'AGMARKNET DNS resolution failed');
+    if (codes.some((code) => ['ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE'].includes(code))) throw new ApiError(502, 'AGMARKNET network connectivity failed');
+    throw new ApiError(502, 'AGMARKNET request failed before an HTTP response');
   }
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) throw new ApiError(502, 'AGMARKNET rejected the configured authorization');
+    if (response.status === 429) throw new ApiError(503, 'AGMARKNET rate limit reached; retry later');
     throw new ApiError(502, `AGMARKNET request failed with status ${response.status}`);
   }
 
@@ -106,6 +111,9 @@ export async function fetchAgmarknetPage(query = {}, options = {}) {
   }
   if (!payload || !Array.isArray(payload.records)) {
     throw new ApiError(502, 'AGMARKNET response did not contain a records array');
+  }
+  if (payload.records.length === 0) {
+    return { total: Number(payload.total) || 0, count: 0, fetchedRecordCount: 0, providerInvalidRecordCount: 0, providerInvalidReasons: {}, limit, offset, records: [], datasetStatus: 'EMPTY_DATASET' };
   }
   const records = [];
   const invalidReasons = {};
@@ -125,6 +133,7 @@ export async function fetchAgmarknetPage(query = {}, options = {}) {
     limit,
     offset,
     records,
+    datasetStatus: records.length === 0 ? 'INVALID_PROVIDER_RECORDS' : 'AVAILABLE',
   };
 }
 

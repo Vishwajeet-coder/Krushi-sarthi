@@ -46,11 +46,14 @@ test('returns an empty list when provider has no matching records', async () => 
   const result = await getMarketPrices({ commodity: 'Unknown crop' }, { env, fetchImpl: async () => jsonResponse({ total: 0, records: [] }) });
   assert.deepEqual(result.records, []);
   assert.equal(result.count, 0);
+  assert.equal(result.datasetStatus, 'EMPTY_DATASET');
 });
 
-test('reports provider HTTP errors without exposing credentials', async () => {
+test('sanitizes HTTP authorization and rate-limit errors', async () => {
   await assert.rejects(getMarketPrices({}, { env, fetchImpl: async () => jsonResponse({ error: 'denied' }, 403) }),
-    (error) => error.statusCode === 502 && !error.message.includes(env.AGMARKNET_API_KEY));
+    (error) => error.statusCode === 502 && error.message === 'AGMARKNET rejected the configured authorization' && !error.message.includes(env.AGMARKNET_API_KEY));
+  await assert.rejects(getMarketPrices({}, { env, fetchImpl: async () => jsonResponse({ error: 'slow down' }, 429) }),
+    (error) => error.statusCode === 503 && error.message === 'AGMARKNET rate limit reached; retry later');
 });
 
 test('reports request timeouts', async () => {
@@ -59,4 +62,11 @@ test('reports request timeouts', async () => {
 
 test('rejects a malformed provider payload', async () => {
   await assert.rejects(getMarketPrices({}, { env, fetchImpl: async () => jsonResponse({ records: 'not-an-array' }) }), { statusCode: 502 });
+});
+
+test('distinguishes DNS and network connectivity failures without exposing low-level details', async () => {
+  await assert.rejects(getMarketPrices({}, { env, fetchImpl: async () => { throw Object.assign(new Error(env.AGMARKNET_API_KEY), { code: 'ENOTFOUND' }); } }),
+    (error) => error.message === 'AGMARKNET DNS resolution failed' && !error.message.includes(env.AGMARKNET_API_KEY));
+  await assert.rejects(getMarketPrices({}, { env, fetchImpl: async () => { throw Object.assign(new Error('private detail'), { cause: { code: 'ECONNREFUSED' } }); } }),
+    (error) => error.message === 'AGMARKNET network connectivity failed');
 });

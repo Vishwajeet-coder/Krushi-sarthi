@@ -40,6 +40,8 @@ export function chooseOverallRecommendation(rankedMarkets = []) {
 
 export function explainRecommendation(recommendation, { localAgentIncome, minimumGainPercentage = 5 } = {}) {
   switch (recommendation?.classification) {
+    case 'PRICE_COMPARISON_ONLY':
+      return 'Fresh reported prices or user quotations support numerical comparisons only; historical evidence is insufficient for a future-income recommendation.';
     case 'APMC_PREFERRED':
       return `${recommendation.market} has an estimated net return above the local offer by at least ${minimumGainPercentage}%, and its supported downside scenario is not below the local agent income.`;
     case 'HIGHER_RETURN_WITH_RISK':

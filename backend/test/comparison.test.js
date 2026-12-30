@@ -11,15 +11,15 @@ const request = {
 };
 const market = (name, state = 'Maharashtra', grade = 'A') => ({
   market: name, state, district: 'Pune', commodity: 'Pomegranate', variety: 'Bhagwa', grade,
-  freshnessStatus: 'FRESH', latestReportDate: new Date('2026-01-01T00:00:00Z'),
+  freshnessStatus: 'FRESH', latestReportDate: new Date('2026-01-01T00:00:00Z'), modalPrice: 7000, unit: 'INR per quintal', availableReportDateCount: 1,
 });
 const config = {
   commodity: 'Pomegranate', destinationMarket: null, sortingRate: 0, boxCapacity: 20, costPerBox: 0,
   loadingCost: 0, unloadingCost: 0, fixedMarketCharges: 0, marketChargePercentage: 0,
   lossPercentage: 0, otherExpenses: 0,
 };
-const dependencies = ({ markets = [market('Market A')], prices = {}, transport = {}, configRows = [config], failMarket } = {}) => ({
-  now: new Date('2026-01-03T00:00:00Z'),
+const dependencies = ({ markets = [market('Market A')], prices = {}, transport = {}, configRows = [config], failMarket, now = new Date('2026-01-03T00:00:00Z') } = {}) => ({
+  now,
   findMarkets: async (query) => { assert.equal(query.scope, request.scope); return markets; },
   getTransport: async ({ destinationMarket, transportQuotation }) => {
     if (transportQuotation !== undefined) return { status: 'AVAILABLE', source: 'MANUAL', totalCost: transportQuotation, rateSource: 'Farmer-entered quotation', isEstimated: false };
@@ -93,13 +93,15 @@ test('excludes an incompatible grade without mapping FAQ to Grade A', async () =
   assert.equal(result.excludedMarkets[0].reason, 'INCOMPATIBLE_GRADE');
 });
 
-test('excludes missing transport and insufficient historical observations', async () => {
+test('returns missing-cost status and latest-price comparison when history is insufficient', async () => {
   const missingTransport = await compareSellingOptions(request, dependencies({
     transport: { 'Market A': { status: 'MISSING_COST', source: null, totalCost: null } },
   }));
-  assert.equal(missingTransport.excludedMarkets[0].reason, 'MISSING_TRANSPORT_COST');
+  assert.equal(missingTransport.missingCostMarkets[0].reason, 'MISSING_TRANSPORT_COST');
   const insufficient = await compareSellingOptions(request, dependencies({ prices: { 'Market A': { status: 'INSUFFICIENT_HISTORY', observations: 2 } } }));
-  assert.equal(insufficient.excludedMarkets[0].reason, 'INSUFFICIENT_HISTORICAL_DATA');
+  assert.equal(insufficient.priceComparisonMarkets[0].comparisonMode, 'LATEST_REPORTED_PRICE');
+  assert.equal(insufficient.priceComparisonMarkets[0].status, 'PRICE_COMPARISON_ONLY');
+  assert.equal(insufficient.overallRecommendation.classification, 'PRICE_COMPARISON_ONLY');
 });
 
 test('isolates one market forecast failure and still evaluates the other market', async () => {
@@ -203,7 +205,63 @@ test('adds stored route travel time to the forecast arrival date', async () => {
 test('excludes markets when both stored cost configuration and complete overrides are missing', async () => {
   const result = await compareSellingOptions(request, dependencies({ configRows: [] }));
   assert.equal(result.marketsEvaluated, 0);
-  assert.equal(result.excludedMarkets[0].reason, 'MISSING_COST_CONFIGURATION');
+  assert.equal(result.missingCostsCount, 1);
+  assert.equal(result.missingCostMarkets[0].status, 'MISSING_COSTS');
+});
+
+test('uses one fresh reported price for a transparent price-only comparison, never a forecast', async () => {
+  const result = await compareSellingOptions(request, dependencies({ prices: { 'Market A': { status: 'INSUFFICIENT_HISTORY', observations: 1 } } }));
+  const item = result.priceComparisonMarkets[0];
+  assert.equal(item.comparisonMode, 'LATEST_REPORTED_PRICE');
+  assert.equal(item.priceSource, 'AGMARKNET');
+  assert.equal(item.forecastAvailable, false);
+  assert.equal(item.priceUsed, 70);
+  assert.equal(item.netIncome, 6900);
+  assert.equal(item.riskAssessmentAvailable, false);
+  assert.match(item.warnings.join(' '), /may change before arrival/);
+  assert.equal(item.downsideNetIncome, null);
+});
+
+test('accepts a valid explicit manual market quotation without persisting it as history', async () => {
+  const result = await compareSellingOptions({ ...request, manualMarketPricesByMarket: { 'Market A': { price: 7200, unit: 'INR per quintal' } } }, dependencies({
+    now: new Date('2026-01-20T00:00:00Z'), prices: { 'Market A': { status: 'INSUFFICIENT_HISTORY', observations: 1 } },
+  }));
+  const item = result.priceComparisonMarkets[0];
+  assert.equal(item.comparisonMode, 'MANUAL_MARKET_PRICE');
+  assert.equal(item.priceSource, 'USER_PROVIDED');
+  assert.equal(item.priceUsed, 72);
+  assert.equal(item.historicalObservationCount, 1);
+});
+
+test('requires manual quotation for stale data and allows the manual fallback', async () => {
+  const deps = dependencies({ now: new Date('2026-01-20T00:00:00Z') });
+  const stale = await compareSellingOptions(request, deps);
+  assert.equal(stale.excludedMarkets[0]?.reason, 'STALE_MARKET_REPORT', JSON.stringify(stale));
+  const manual = await compareSellingOptions({ ...request, manualMarketPricesByMarket: { 'Market A': { price: 70, unit: 'INR per kg' } } }, deps);
+  assert.equal(manual.priceComparisonMarkets[0].comparisonMode, 'MANUAL_MARKET_PRICE');
+});
+
+test('rejects unsupported manual price units and unsupported stored price units', async () => {
+  await assert.rejects(compareSellingOptions({ ...request, manualMarketPricesByMarket: { 'Market A': { price: 70, unit: 'bags' } } }, dependencies()), /unit must be INR per kg or INR per quintal/);
+  const result = await compareSellingOptions(request, dependencies({ markets: [{ ...market('Market A'), unit: 'per crate' }], prices: { 'Market A': { status: 'INSUFFICIENT_HISTORY', observations: 1 } } }));
+  assert.equal(result.excludedMarkets[0].reason, 'INVALID_PRICE_UNIT');
+});
+
+test('does not mix forecast-backed and price-only markets in their ranking', async () => {
+  const result = await compareSellingOptions(request, dependencies({ markets: [market('Forecast'), market('Current only')], prices: { 'Current only': { status: 'INSUFFICIENT_HISTORY', observations: 1 } } }));
+  assert.deepEqual(result.rankedMarkets.map((item) => item.market), ['Forecast']);
+  assert.deepEqual(result.priceComparisonMarkets.map((item) => item.market), ['Current only']);
+  assert.equal(result.forecastSupportedCount, 1);
+  assert.equal(result.priceComparisonCount, 1);
+});
+
+test('reports price-only potential loss or gain without a recommendation', async () => {
+  const loss = await compareSellingOptions(request, dependencies({ markets: [{ ...market('Below local'), modalPrice: 4000 }], prices: { 'Below local': { status: 'INSUFFICIENT_HISTORY', observations: 1 } } }));
+  assert.equal(loss.priceComparisonMarkets[0].expectedGain, -1100);
+  assert.equal(loss.priceComparisonMarkets[0].recommendation, 'PRICE_COMPARISON_ONLY');
+  const gain = await compareSellingOptions(request, dependencies({ prices: { 'Market A': { status: 'INSUFFICIENT_HISTORY', observations: 1 } } }));
+  assert.equal(gain.priceComparisonMarkets[0].expectedGain, 1900);
+  assert.equal(gain.priceComparisonMarkets[0].recommendation, 'PRICE_COMPARISON_ONLY');
 });
 
 test('sorts by downside income and keeps deterministic market names', () => {
