@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+.env.local
+.env.*.local
+*.png
+check-ui.mjs
+.chrome-cdp-profile/

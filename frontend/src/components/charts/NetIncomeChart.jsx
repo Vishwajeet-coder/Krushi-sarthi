@@ -1,0 +1,8 @@
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { formatINR } from '../../utils/format.js';
+
+export default function NetIncomeChart({ markets, label, title = 'Net income by market', valueLabel = 'Net income' }) {
+  if (!markets.length) return null;
+  const data = [...markets].sort((a, b) => (b.netIncome ?? b.expectedNetIncome ?? 0) - (a.netIncome ?? a.expectedNetIncome ?? 0)).map((item) => ({ name: item.market, income: item.netIncome ?? item.expectedNetIncome ?? 0 }));
+  return <section className="panel p-4 sm:p-5"><div className="mb-4 flex items-center justify-between"><div><h2 className="section-title">{title}</h2><p className="mt-1 text-xs text-muted">{label}</p></div><span className="h-2.5 w-2.5 rounded-full bg-leaf" aria-hidden="true" /></div><div className="h-[230px] w-full"><ResponsiveContainer width="100%" height="100%"><BarChart data={data} layout="vertical" margin={{ top: 2, right: 12, left: 4, bottom: 2 }} barCategoryGap={13}><CartesianGrid horizontal={false} stroke="#e8eee8" /><XAxis type="number" tickFormatter={(value) => `₹${Math.round(value / 1000)}k`} tick={{ fontSize: 11, fill: '#66736a' }} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={75} tick={{ fontSize: 11, fill: '#34443a' }} axisLine={false} tickLine={false} /><Tooltip formatter={(value) => [formatINR(value), valueLabel]} cursor={{ fill: '#f3f7f3' }} contentStyle={{ border: '1px solid #dce5dc', borderRadius: 10, fontSize: 12 }} /><Bar dataKey="income" fill="#166534" radius={[0, 5, 5, 0]} maxBarSize={23} /></BarChart></ResponsiveContainer></div></section>;
+}
