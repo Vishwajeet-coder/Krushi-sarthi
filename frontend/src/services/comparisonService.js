@@ -1,12 +1,12 @@
 import { compareDemoMarkets } from './demoComparisonService.js';
+import { api, ApiClientError } from './apiClient.js';
 
-const appMode = import.meta.env.VITE_APP_MODE || 'demo';
-const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000/api/v1';
+const appMode = (import.meta.env.VITE_APP_MODE || 'demo').trim().toLowerCase();
 
-function makeBackendRequest(input, marketCostOverride, manualQuote) {
-  const body = {
+export function makeBackendRequest(input, marketCostOverride, manualQuote) {
+  return {
     commodity: input.crop,
-    variety: input.variety,
+    ...(input.variety ? { variety: input.variety } : {}),
     grade: input.grade,
     quantity: Number(input.quantity),
     localOffer: Number(input.localOffer),
@@ -17,18 +17,45 @@ function makeBackendRequest(input, marketCostOverride, manualQuote) {
     ...(marketCostOverride ? { costOverridesByMarket: marketCostOverride } : {}),
     ...(manualQuote ? { manualMarketPricesByMarket: manualQuote } : {}),
   };
-  return body;
 }
 
-function normalizeLiveResponse(payload) {
-  const data = payload?.data;
-  if (!payload?.success || !data || typeof data !== 'object') throw new Error(payload?.message || 'The comparison service returned an invalid response.');
-  const normalize = (row) => ({ ...row, id: `${row.state}|${row.district}|${row.market}` });
+function marketId(row) {
+  return row.id || `${row.state || ''}|${row.district || ''}|${row.market || ''}`;
+}
+
+function normalizeMarket(row) {
+  if (!row || typeof row !== 'object' || typeof row.market !== 'string') {
+    throw new ApiClientError('The server returned a market with missing details.', { code: 'INVALID_RESPONSE' });
+  }
+  const netIncome = row.netIncome ?? row.expectedNetIncome ?? null;
+  const gain = row.expectedGain ?? row.expectedGainComparedWithLocalAgent ?? null;
+  const totalExpenses = row.totalExpenses ?? row.costs?.expenses?.totalSellingExpenses ?? null;
+  return {
+    ...row,
+    id: marketId(row),
+    netIncome,
+    expectedNetIncome: row.expectedNetIncome ?? netIncome,
+    expectedGain: gain,
+    expectedGainComparedWithLocalAgent: row.expectedGainComparedWithLocalAgent ?? gain,
+    totalExpenses,
+    priceUsed: row.priceUsed ?? row.expectedPrice ?? null,
+  };
+}
+
+export function normalizeLiveResponse(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new ApiClientError('The comparison response was not in the expected format.', { code: 'INVALID_RESPONSE' });
+  }
+  for (const key of ['rankedMarkets', 'priceComparisonMarkets', 'missingCostMarkets', 'excludedMarkets']) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      throw new ApiClientError(`The comparison response has an invalid ${key} field.`, { code: 'INVALID_RESPONSE' });
+    }
+  }
   return {
     ...data,
-    rankedMarkets: (data.rankedMarkets || []).map(normalize),
-    priceComparisonMarkets: (data.priceComparisonMarkets || []).map(normalize),
-    missingCostMarkets: data.missingCostMarkets || [],
+    rankedMarkets: (data.rankedMarkets || []).map(normalizeMarket),
+    priceComparisonMarkets: (data.priceComparisonMarkets || []).map(normalizeMarket),
+    missingCostMarkets: (data.missingCostMarkets || []).map(normalizeMarket),
     excludedMarkets: data.excludedMarkets || [],
     demoMode: false,
   };
@@ -36,21 +63,19 @@ function normalizeLiveResponse(payload) {
 
 export async function compareMarkets(input, { marketCostOverride, manualQuote, signal } = {}) {
   if (appMode === 'demo') {
-    await new Promise((resolve) => window.setTimeout(resolve, 280));
+    await new Promise((resolve, reject) => {
+      const finish = () => { signal?.removeEventListener('abort', cancel); resolve(); };
+      const timeout = window.setTimeout(finish, 280);
+      const cancel = () => { window.clearTimeout(timeout); signal?.removeEventListener('abort', cancel); reject(new ApiClientError('Request cancelled.', { code: 'CANCELLED' })); };
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel, { once: true });
+    });
     return compareDemoMarkets(input, marketCostOverride || {}, manualQuote || {});
   }
-  if (appMode !== 'live') throw new Error(`Unknown VITE_APP_MODE: ${appMode}`);
-  const response = await fetch(`${apiBase}/compare`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(makeBackendRequest(input, marketCostOverride, manualQuote)),
-    signal,
-  });
-  let payload;
-  try { payload = await response.json(); }
-  catch { throw new Error(`The live API returned an unreadable response (HTTP ${response.status}).`); }
-  if (!response.ok) throw new Error(payload?.message || `Live API request failed (HTTP ${response.status}).`);
-  return normalizeLiveResponse(payload);
+  if (appMode !== 'live') throw new ApiClientError('VITE_APP_MODE must be either demo or live.', { code: 'CONFIGURATION_ERROR' });
+  const data = await api.compare(makeBackendRequest(input, marketCostOverride, manualQuote), { signal });
+  return normalizeLiveResponse(data);
 }
 
 export const isDemoMode = () => appMode === 'demo';
+export const getAppMode = () => appMode;

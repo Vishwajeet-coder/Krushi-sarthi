@@ -5,11 +5,16 @@ export const demoMarkets = [
   { id: 'delhi', name: 'Delhi', district: 'Azadpur', state: 'Delhi', pricePerKg: 65, expenses: { sorting: 1200, packaging: 2000, transportation: 3800, loading: 400, unloading: 300, marketCharges: 300, other: 0 }, reportAgeDays: 2 },
 ];
 
+import pomegranateImage from '../assets/pomegranate.svg';
+import tomatoImage from '../assets/tomato.svg';
+import onionImage from '../assets/onion.svg';
+import wheatImage from '../assets/wheat.svg';
+
 export const cropOptions = [
-  { name: 'Pomegranate', image: '/src/assets/pomegranate.svg' },
-  { name: 'Tomato', image: '/src/assets/tomato.svg' },
-  { name: 'Onion', image: '/src/assets/onion.svg' },
-  { name: 'Wheat', image: '/src/assets/wheat.svg' },
+  { name: 'Pomegranate', marathi: 'डाळिंब', image: pomegranateImage },
+  { name: 'Tomato', marathi: 'टोमॅटो', image: tomatoImage },
+  { name: 'Onion', marathi: 'कांदा', image: onionImage },
+  { name: 'Wheat', marathi: 'गहू', image: wheatImage },
 ];
 
 export const stateOptions = ['Maharashtra', 'Karnataka', 'Gujarat', 'Madhya Pradesh', 'Rajasthan', 'Delhi', 'Uttar Pradesh'];
