@@ -11,7 +11,7 @@ import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 const app = express();
 
 app.use(cors());
-app.use(express.json({ limit: process.env.JSON_BODY_LIMIT ?? '100kb' }));
+app.use(express.json());
 app.use('/health', healthRoutes);
 app.use('/api/v1/market', marketRoutes);
 app.use('/api/v1/markets', marketDiscoveryRoutes);
